@@ -966,7 +966,44 @@
     const cards = () => [...document.querySelectorAll(".card")];
     // a card folded into its section's tray: there, but not in view until the section is opened
     function isFolded(c){ const sec = c.closest(".section"); return c.dataset.tail==="1" && !(sec && sec.classList.contains("tray-open")); }
-    const STAT  = [["feed","feed"],["picks","picks"],["steals","steals"],["liked","liked"],["cart","cart"],["archived","archived"],["all","all"]];
+    // ---- seen / unseen (Charles 2026-12-10): a card counts as SEEN once it has sat at least half on
+    // screen for ~0.7s. "unseen" shows un-acted cards that never have, and clear feed never clears
+    // them, so a clear-all can't wipe pieces that landed after the last time he scrolled. Kept on this
+    // device (localStorage). First run on a device: everything already in the feed counts as seen
+    // except the newest scan's cards, so the tab starts with what is actually new.
+    const SEEN_KEY = "vegaCloset.seen.v1";
+    let SEEN = null;
+    try { const raw = localStorage.getItem(SEEN_KEY); if (raw) SEEN = new Set(JSON.parse(raw)); } catch(e){}
+    if (!SEEN){
+      SEEN = new Set();
+      (F.sections||[]).forEach(s=>s.items.forEach(it=>{ if (!it.isNew) SEEN.add(it.url); }));
+    }
+    let seenDirty = true;
+    function saveSeen(){
+      if (!seenDirty) return; seenDirty = false;
+      try { localStorage.setItem(SEEN_KEY, JSON.stringify([...SEEN].slice(-40000))); } catch(e){}
+    }
+    const isSeen = c => SEEN.has(decodeURIComponent(c.dataset.url||""));
+    if ("IntersectionObserver" in window){
+      const timers = new Map();
+      const io = new IntersectionObserver(es=>es.forEach(e=>{
+        const c = e.target;
+        if (e.isIntersecting && e.intersectionRatio >= 0.5){
+          if (!timers.has(c)) timers.set(c, setTimeout(()=>{
+            timers.delete(c); const u = decodeURIComponent(c.dataset.url||"");
+            if (u && !SEEN.has(u)){ SEEN.add(u); seenDirty = true; c.dataset.seen = "1"; }
+            io.unobserve(c);
+          }, 700));
+        } else if (timers.has(c)){ clearTimeout(timers.get(c)); timers.delete(c); }
+      }), { threshold:[0.5] });
+      cards().forEach(c=>{ if (isSeen(c)) c.dataset.seen = "1"; else io.observe(c); });
+      setInterval(saveSeen, 4000);
+      document.addEventListener("visibilitychange", ()=>{ if (document.hidden) saveSeen(); });
+      window.addEventListener("pagehide", saveSeen);
+    } else {
+      cards().forEach(c=>{ c.dataset.seen = "1"; });       // no observer: never block a clear
+    }
+    const STAT  = [["feed","feed"],["unseen","unseen"],["picks","picks"],["steals","steals"],["liked","liked"],["cart","cart"],["archived","archived"],["all","all"]];
     const CATS  = [["all","all"],["outerwear","outerwear"],["tops","tops"],["pants","bottoms"],["shoes","footwear"],["accessories","accessories"]];
     const PLATS = [["all","all"],["grailed","grailed"],["the realreal","therealreal"],["ssense","ssense"]];
     const PRICES= [["all","all"],["under $200","0-200"],["$200–500","200-500"],["$500–1k","500-1000"],["$1k+","1000-"]];
@@ -974,6 +1011,7 @@
     const szSeen = new Set(cards().map(c=>c.dataset.sz));
     const SIZES = [["all","all"],["L","L"],["XL","XL"],["XXL","XXL"],["w 36","w36"],["w 38","w38"],["us 14","us14"],["us 15","us15"],["eu 46-48","eu46-48"],["one size","os"],["us 13","us13"],["eu 47-49","eu47-49"]].filter(([l,v])=>v==="all"||szSeen.has(v));
     function statusMatch(c,s){
+      if (s==="unseen")   return c.dataset.seen!=="1" && statusMatch(c,"feed");   // un-acted and never on screen yet
       if (s==="picks")    return c.dataset.pick==="1" && statusMatch(c,"feed");   // the 40 strongest cards, still un-acted
       if (s==="steals")   return c.dataset.steal==="1" && statusMatch(c,"feed");  // priced well under what the brand usually lists for
       if (s==="liked")    return c.dataset.liked==="1" && c.dataset.carted!=="1";
@@ -1076,6 +1114,7 @@
           em.textContent = q ? "no results for \""+SEARCH_Q+"\". try a different search."
                          : VIEW.status==="feed"     ? (foldedTotal ? "nothing left in view. " + foldedTotal + " more sit folded in the sections below — tap + more on a section to open it, or scan now for fresh pieces."
                                                                    : "you're all caught up. tap scan now for fresh pieces, or 'all' to browse everything you've saved.")
+                         : VIEW.status==="unseen"   ? "you've seen everything in your feed. new pieces land here first after each scan."
                          : VIEW.status==="picks"    ? "no picks yet — they land with the next rebuild."
                          : VIEW.status==="steals"   ? "no steals right now — a steal is a piece you'd rate, priced well under what its house usually lists for."
                          : VIEW.status==="liked"    ? "nothing loved here yet."
@@ -1298,10 +1337,12 @@
       // only un-acted feed items — never anything loved or passed. This dismisses from the VIEW
       // (adds to taste.dismissedUrls); it never touches catalog rows or signals, so no data is lost.
       // folded tray cards stay: he hasn't seen them, so clearing them would train the model on nothing
-      const toClear = cards().filter(c => c.dataset.liked==="0" && c.dataset.archived==="0"
+      // unseen cards stay too (2026-12-10): a clear only ever drops what he has actually looked at
+      const unseenLeft = cards().filter(c => c.dataset.liked==="0" && c.dataset.archived==="0" && c.dataset.seen!=="1" && !isFolded(c)).length;
+      const toClear = cards().filter(c => c.dataset.liked==="0" && c.dataset.archived==="0" && c.dataset.seen==="1"
                                        && !(c.dataset.tail==="1" && !c.closest(".section").classList.contains("tray-open")));
       const urls = toClear.map(c => decodeURIComponent(c.dataset.url||"")).filter(Boolean);
-      if (!urls.length){ ok.textContent = "nothing to clear"; setTimeout(()=>{ ok.textContent=""; },2500); return; }
+      if (!urls.length){ ok.textContent = unseenLeft ? "nothing seen to clear. "+unseenLeft+" unseen stay in the unseen tab" : "nothing to clear"; setTimeout(()=>{ ok.textContent=""; },3500); return; }
       ok.textContent = "clearing "+urls.length+"…";
       try {
         const { data: t, error: ge } = await sb.from('taste').select('payload').eq('user_id', userId).single();
@@ -1313,7 +1354,7 @@
         toClear.forEach(c => c.remove());
         applyFilters();
         const foldedLeft = cards().filter(c => c.dataset.liked==="0" && c.dataset.archived==="0" && isFolded(c)).length;
-        ok.textContent = "cleared "+urls.length+" pieces" + (foldedLeft ? " — "+foldedLeft+" more stay folded in the sections below; open a section's + more to see them, clear again to drop them too" : " — they can return on future scans");
+        ok.textContent = "cleared "+urls.length+" pieces" + (unseenLeft ? ". "+unseenLeft+" you haven't seen yet stay in the unseen tab" : "") + (foldedLeft ? " — "+foldedLeft+" more stay folded in the sections below; open a section's + more to see them, clear again to drop them too" : " — they can return on future scans");
         setTimeout(()=>{ ok.textContent=""; },5000);
       } catch(e){ console.error(e); ok.textContent = "couldn't clear — try again"; }
     };

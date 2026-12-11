@@ -137,6 +137,11 @@ def main():
             for u in sorted(img, key=lambda u: -img[u])[:HEAD_VISION]:
                 if vs.get(u) is not None: imgh[u] = img[u] + VNUDGE * (vs[u] - 0.5)
             report("image model + vision on the head (NEW PRODUCTION)", imgh)
+            for vn in (0.15, 0.3):                  # 2026-12-10: is a lighter vision nudge worth keeping on top of the image model?
+                imv = dict(img)
+                for u in sorted(img, key=lambda u: -img[u])[:HEAD_VISION]:
+                    if vs.get(u) is not None: imv[u] = img[u] + vn * (vs[u] - 0.5)
+                report(f"image model + vision nudge {vn}", imv)
     except ImportError:
         print("(numpy not installed: image model skipped)")
     vis = {u: (vs[u] if vs.get(u) is not None else 0.5) for u in s1}

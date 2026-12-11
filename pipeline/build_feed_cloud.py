@@ -29,8 +29,25 @@ SHELF_DAYS = 2           # a search shelf survives this many days of nightly reb
 SHELF_MIN = 3            # a shelf with fewer live pieces than this is done and disappears
 UPLOAD_MULT = 3          # wardrobe uploads count this many times their bucket weight (receipts/rotation 3, grails 2, looks 1), capped at the user's tap count
 DIR_NUDGE = 0.06         # taste.direction: a stated preference moves a card about one decile up or down (Charles 2026-10-15: slim in, oversized/boxy out)
+NEARDUP_COS = 0.97        # same-photo collapse threshold (see assembly 1a)
 CLIP_MIN_ROWS = 300      # image model needs this many embedded rated pieces (and 30 likes) before it ranks a user
 CLIP_ON = os.environ.get("CLIP", "1").strip() != "0"   # kill switch
+# 2026-12-10: keyword-stuffed "<house> style" listings. One Grailed seller ("zx ...", "otl ...") posts the
+# same cheap PU jacket dozens of times, each title naming two or more houses + "style" under a generic
+# brand. Not the house, not resale: never shown. Needs ALL of: the word "style", 2+ house names, and a
+# generic listing brand, so a real "Rick Owens" listing or a "Prada style" one-off from a named brand passes.
+KNOCKOFF_HOUSES = ["louis vuitton", "louisvuitton", "alyx", "balenciaga", "rick owens", "rickowens", "prada", "junya",
+    "junyawatanabe", "undercover", "number nine", "numbernine", "raf simons", "rafsimons", "helmut lang", "helmutlang",
+    "margiela", "marni", "vetements", "acne", "our legacy", "ourlegacy", "chrome hearts", "saint laurent", "dior",
+    "gucci", "givenchy", "celine", "bottega", "enfants riches", "erd", "thugclub", "kapital", "martine rose", "hermes",
+    "supreme", "stussy", "vlone", "offwhite", "off white", "vale", "bape", "palace", "fear of god", "gallery dept", "sp5der", "amiri", "hellstar"]
+_KO_RX = re.compile(r"\b(?:" + "|".join(re.escape(h) for h in KNOCKOFF_HOUSES) + r")\b", re.I)
+_GENERIC_BRANDS = {"vintage", "other", "japanese brand", "streetwear", "designer", "", "none", "unbranded", "custom"}
+def knockoff(it):
+    t = it.get("title") or ""
+    if not re.search(r"\bstyle\b", t, re.I): return False
+    if (it.get("brand") or "").strip().lower() not in _GENERIC_BRANDS: return False
+    return len({m.group(0).lower().replace(" ", "") for m in _KO_RX.finditer(t)}) >= 2
 DRY_RUN = bool(os.environ.get("DRY_RUN", "").strip())   # build + print, write nothing (local verification)
 _KIDS = re.compile(r"\b(?:boys|girls)['’](?=\s)|\bkids?\b|\btoddler\b|\binfant\b|\byouth\b(?= ?(?:size|xs|s|m|l|xl)\b)|\bboys'? (?:size|swim|tee|hoodie|jacket|pants|shorts)\b|\bgirls'? (?:size|swim|dress|t-?shirt|tee)\b", re.I)
 _JKT  = re.compile(r"\b(?:track|coach|bomber|denim|leather|puffer|shirt|work|chore|trucker|varsity|harrington) jackets?\b|\bwindbreaker\b|\banorak\b", re.I)
@@ -462,7 +479,7 @@ def build_for_user(uid, taste, catalog):
     # ---- image-similarity ranker (2026-11-13): where a piece has a CLIP fingerprint and the user has
     # enough embedded history, stage-1 becomes the image model's probability. Everything downstream
     # (gates, gems, tray, picks, direction nudge, vision on the head) keeps working on that score.
-    n_clip = 0; clip_note = "off"
+    n_clip = 0; clip_note = "off"; emb = {}
     if clip_rank is not None and CLIP_ON:
         try:
             lab_urls = {}
@@ -470,7 +487,6 @@ def build_for_user(uid, taste, catalog):
                 u = (t[1] or {}).get("url") or ""
                 if u and not u.startswith("upload:"): lab_urls[u] = (t[0], t[2] if len(t) > 2 else 1.0)
             live_urls = [it["url"] for it in items if not it["isArchived"] and not it["isLiked"]]
-            emb = {}
             def _fetch_emb(urls):            # parallel, 100 per call; only what we will actually use
                 chunks = [urls[i:i+100] for i in range(0, len(urls), 100)]
                 def one(ch):
@@ -557,10 +573,12 @@ def build_for_user(uid, taste, catalog):
             need = float(r.get("vintage_min_statement", 5)) if vint else float(r.get("apparel_min_statement", 4))
             return st_ < need
         return False
-    n_avoided = 0
+    n_avoided = 0; n_knockoff = 0
     for it in items:
         if not it["isArchived"] and not it["isLiked"] and (brand_avoided(it.get("brand")) or rule_blocks(it)):
             it["_drop"] = True; n_avoided += 1
+        elif not it["isArchived"] and not it["isLiked"] and knockoff(it):
+            it["_drop"] = True; n_knockoff += 1
     items = [it for it in items if not it.get("_drop")]
     n_gated_out = 0
     n_foreign_out = 0
@@ -657,7 +675,12 @@ def build_for_user(uid, taste, catalog):
     vb = taste.get("visualBrief")
     brief = vb if isinstance(vb, str) else (vb.get("brief") if isinstance(vb, dict) and isinstance(vb.get("brief"), str) else (json.dumps(vb)[:4000] if vb else None))
     n_stage2 = 0; n_fresh = 0
-    if brief:
+    # 2026-12-10: where the image model ranks this user, the vision nudge stopped helping. Backtest
+    # (cutoff 11-13, 128 held-out likes, 300-card feed): image alone 24 | + vision 0.6 (old) 19 |
+    # + vision 0.15 24 (a tie, pure cost). So image-model users skip stage 2 entirely (no nudge, no
+    # fresh Claude verdicts); users still below the image bar keep it. Kill switch: VISION_WITH_CLIP=1.
+    skip_vision = n_clip > 0 and os.environ.get("VISION_WITH_CLIP", "").strip() != "1"
+    if brief and not skip_vision:
         # verdicts judged against an older rubric are stale once the rubric changes (taste.meta.briefChangedAt):
         # they drop out of the cache and the head gets re-judged within the fresh budget
         brief_changed = (taste.get("meta") or {}).get("briefChangedAt") or ""
@@ -726,6 +749,33 @@ def build_for_user(uid, taste, catalog):
         g[0]["similar"] = len(g) - 1
         for d in g[1:]: drop.add(d["url"]); n_dupes += 1
     items = [it for it in items if it["url"] not in drop]
+    # 1a) same PHOTO, different title (2026-12-10): relists, the same piece posted per size ("Size L" /
+    #     "Size XL"), and spam sellers who repost one jacket under new titles. Where the image model
+    #     fetched fingerprints, cosine >= NEARDUP_COS collapses to the best-scored card (0.97 checked
+    #     by hand on his feed: 68 merges, all the same piece; 0.93 started merging different pants).
+    n_photo_dupes = 0
+    if emb and clip_rank is not None:
+        np_ = clip_rank.np
+        live = [it for it in items if not it["isArchived"] and not it["isLiked"] and it["url"] in emb]
+        if 1 < len(live) <= 12000:
+            live.sort(key=lambda x: -x["score"])
+            X = np_.stack([clip_rank.decode(emb[it["url"]]) for it in live]).astype(np_.float32)
+            X /= np_.maximum(np_.linalg.norm(X, axis=1, keepdims=True), 1e-6)
+            gone = np_.zeros(len(live), dtype=bool); drop2 = set()
+            with np_.errstate(all="ignore"):
+                for a in range(0, len(live), 1024):
+                    S = X[a:a + 1024] @ X.T
+                    for r in range(S.shape[0]):
+                        j = a + r
+                        if gone[j]: continue
+                        hit = np_.where((S[r] >= NEARDUP_COS) & ~gone)[0]
+                        hit = hit[hit > j]                         # only lower-scored cards fold into this one
+                        if len(hit):
+                            gone[hit] = True
+                            live[j]["similar"] = live[j].get("similar", 0) + len(hit)
+                            for k in hit: drop2.add(live[k]["url"])
+            n_photo_dupes = len(drop2)
+            items = [it for it in items if it["url"] not in drop2]
     # 1b) steals (Charles 2026-09-22): priced at or under STEAL_RATIO of what this brand+category
     #     usually lists for across the catalog (a 46k-item price index — no retail prices scraped
     #     yet), AND in the user's top half by taste. Same gender only; brand medians need >= 5 items.
@@ -879,8 +929,8 @@ def build_for_user(uid, taste, catalog):
     taste.setdefault("brands", {})["loved"] = loved; taste.setdefault("meta", {})["lastUpdated"] = TODAY
     if not DRY_RUN: api("PATCH", f"/rest/v1/taste?user_id=eq.{uid}", {"payload": taste}, {"Prefer":"return=minimal"})
     print(f"  user {uid[:8]}: {total} to review ({n_tray} in the tray{', ' + str(len(shelf_items)) + ' on the search shelf' if shelf_items else ''}), {n_liked} liked, {n_arch} archived | "
-          f"stage-2 vision on {n_stage2} head items ({n_fresh} fresh) | attrs backfilled {n_backfill} | image-ranked {n_clip} | {n_gated_out} gated out across {len(gated)} combos, "
-          f"deep-gated: {deep_gated} | {n_foreign_out} outside-brand-wall ({n_gems} gems kept) | {n_size_retired} size-retired | {n_dupes} dupes collapsed | {n_family} same-piece hidden | {n_sold} sold hidden | {n_fold_aged} fold-retired | {n_avoided} avoided/brand-rule | {n_steals} steals"
+          f"stage-2 vision on {n_stage2} head items ({n_fresh} fresh{', off: image model ranks' if skip_vision else ''}) | attrs backfilled {n_backfill} | image-ranked {n_clip} | {n_gated_out} gated out across {len(gated)} combos, "
+          f"deep-gated: {deep_gated} | {n_foreign_out} outside-brand-wall ({n_gems} gems kept) | {n_size_retired} size-retired | {n_dupes} dupes collapsed | {n_photo_dupes} same-photo collapsed | {n_knockoff} knockoff titles | {n_family} same-piece hidden | {n_sold} sold hidden | {n_fold_aged} fold-retired | {n_avoided} avoided/brand-rule | {n_steals} steals"
           + (f" | promoted {promoted}" if promoted else ""))
 
 def main():

@@ -956,6 +956,7 @@ STYLE_QUERIES = int(os.environ.get("STYLE_QUERIES", "14"))
 STYLE_MAX = int(os.environ.get("STYLE_MAX", "300"))       # new style-lane pieces per user per run (attrs cost ~$0.004 each)
 _STYLE_STOP = set("the a an and of with in on for size new mens men's men women womens xl l m s xxl xs vintage authentic tags w/ by x "
                   "rare nwt bnwt brand used good great condition fits fit like".split())
+STYLE_PER_CAT = int(os.environ.get("STYLE_PER_CAT", "3"))   # min searches each for bottoms + footwear
 def style_queries(uid, payload, n=STYLE_QUERIES):
     from datetime import datetime, timezone, timedelta
     since = (datetime.now(timezone.utc) - timedelta(days=365)).isoformat()
@@ -963,15 +964,29 @@ def style_queries(uid, payload, n=STYLE_QUERIES):
     urls_ = [r["url"] for r in sg] if st == 200 and isinstance(sg, list) else []
     titles = []
     for i in range(0, len(urls_), 50):
-        st2, rr = sb("GET", "/rest/v1/catalog?select=title,brand&url=in.(" + ",".join(urllib.parse.quote(u, safe="") for u in urls_[i:i+50]) + ")")
+        st2, rr = sb("GET", "/rest/v1/catalog?select=title,brand,category&url=in.(" + ",".join(urllib.parse.quote(u, safe="") for u in urls_[i:i+50]) + ")")
         if st2 == 200 and isinstance(rr, list): titles += rr
     brands_l = {norm(b) for b in ((payload.get("brands") or {}).get("loved") or [])} | {norm(r.get("brand")) for r in titles}
     btoks = {t for b in brands_l for t in re.findall(r"[a-z]+", b)}
-    bg = Counter()
+    bg = Counter(); bgc = {"bottoms": Counter(), "footwear": Counter()}
     for r in titles:
         w = [t for t in re.findall(r"[a-z]+", (r.get("title") or "").lower()) if t not in _STYLE_STOP and t not in btoks and len(t) > 2]
-        bg.update(" ".join(p) for p in zip(w, w[1:]))
+        pairs = [" ".join(p) for p in zip(w, w[1:])]
+        bg.update(pairs)
+        if r.get("category") in bgc: bgc[r["category"]].update(pairs)
     q = [k for k, c in bg.most_common(80) if c >= 2][:n]
+    # 2026-12-10: likes skew to outerwear + tops, so mined searches were ~all jackets and shirts and the
+    # lane barely looked for trousers or shoes (8 bottoms + 4 footwear likes in a month). Every user now
+    # gets STYLE_PER_CAT searches each for bottoms and footwear: mined from their own likes in that
+    # category first, then their stated direction, then plain defaults.
+    pref0 = ((((payload.get("direction") or {}).get("silhouettes") or {}).get("prefer") or [""])[0] or "").strip()
+    defaults = {"bottoms": [f"{pref0} jeans".strip(), f"{pref0} trousers".strip(), "leather pants", "straight leg denim"],
+                "footwear": ["leather boots", "derby shoes", "chelsea boots", "leather sneakers"]}
+    for cat_, cnt in bgc.items():
+        have = sum(1 for k in q if k in cnt)
+        extra = [k for k, c in cnt.most_common(40) if c >= 2 and k not in q] + [d for d in defaults[cat_] if d not in q]
+        q += extra[:max(0, STYLE_PER_CAT - have)]
+    if pref0: q += [f"{pref0} jeans", f"{pref0} trousers"]     # stated direction applies to bottoms too, always searched
     # stated direction (taste.direction): "slim" + the garments he likes most
     pref = (((payload.get("direction") or {}).get("silhouettes") or {}).get("prefer") or [])[:1]
     garments = [g for g in ("leather jacket", "jeans", "trousers", "bomber jacket", "knit", "shirt") if any(g.split()[0] in k for k in q)][:4]
