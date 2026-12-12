@@ -63,7 +63,7 @@ def main():
     sig = fetch_all(f"/rest/v1/signals?select=url,action,created_at,reasons&user_id=eq.{UID}&order=created_at.asc")
     taste = get(f"/rest/v1/taste?select=payload&user_id=eq.{UID}")[0]["payload"]
     gender = norm(taste.get("gender")) or "men"
-    dismissed = set((taste.get("signals") or {}).get("dismissedUrls") or [])
+    dismissed = set((taste.get("signals") or {}).get("dismissedUrls") or []) - set((taste.get("signals") or {}).get("clearedUnseen") or [])
     acted = {s["url"] for s in sig}
     urls = sorted(acted | dismissed); cat = {}
     for i in range(0, len(urls), 80):

@@ -260,6 +260,8 @@
   .morepop .sigbtn, .morepop .signout { width:100%; text-align:left; border:none; background:none;
     padding:11px 14px; border-bottom:1px solid var(--line-faint); font-size:10px; letter-spacing:0.12em; color:var(--ink); }
   .morepop .signout { border-bottom:none; }
+  .clearpick .sigbtn { padding-left:26px; white-space:nowrap; }
+  body:has(.morepop.open) #topBtn { opacity:0; pointer-events:none; }   /* it sat on top of the menu */
   .morepop .sigbtn:hover, .morepop .signout:hover { background:rgba(255,255,255,0.6); }
   .morepop .sigbtn.on { background:var(--acc); }
 
@@ -500,6 +502,10 @@
         <button class="sigbtn" id="openModel" type="button">your model</button>
         <button class="sigbtn" id="hidePass" type="button">hide passed</button>
         <button class="sigbtn" id="clearFeed" type="button">clear feed</button>
+        <div class="clearpick" id="clearPick" hidden>
+          <button class="sigbtn" id="clearSeen" type="button"></button>
+          <button class="sigbtn" id="clearAll" type="button"></button>
+        </div>
         <button class="signout" id="signOut" type="button">sign out</button>
       </div>
     </div>
@@ -914,7 +920,7 @@
       const condPill = it.condition ? `<span class="pill">${esc(it.condition)}</span>` : "";
       const simPill  = it.similar ? `<span class="pill">+${Number(it.similar)} more listed</span>` : "";   // dupes collapsed by the builder
       const stealPill = it.steal ? `<span class="pill">steal · ${Number(it.stealPct)}% under typical</span>` : "";
-      const why = (it.reasons||[]).slice(0,4).map(r=>`<span class="w">${esc(r)}</span>`).join("");
+      const why = (it.reasons||[]).filter(r=>!/^discovery:/.test(r)).slice(0,4).map(r=>`<span class="w">${esc(r)}</span>`).join("");
       const initial = esc((it.brand||"?").charAt(0));
       const img = safeUrl(it.image), href = safeUrl(it.url);
       const plat = esc(platLabel[it.platform]||it.platform);
@@ -967,8 +973,8 @@
     // a card folded into its section's tray: there, but not in view until the section is opened
     function isFolded(c){ const sec = c.closest(".section"); return c.dataset.tail==="1" && !(sec && sec.classList.contains("tray-open")); }
     // ---- seen / unseen (Charles 2026-12-10): a card counts as SEEN once it has sat at least half on
-    // screen for ~0.7s. "unseen" shows un-acted cards that never have, and clear feed never clears
-    // them, so a clear-all can't wipe pieces that landed after the last time he scrolled. Kept on this
+    // screen for ~0.7s, or been scrolled past. "unseen" shows un-acted cards that never have, and clear feed never clears
+    // them, unless he picks clear all. Kept on this
     // device (localStorage). First run on a device: everything already in the feed counts as seen
     // except the newest scan's cards and the folded ones, which he has never had on screen.
     const SEEN_KEY = "vegaCloset.seen.v2";   // v1 seeded folded cards as seen
@@ -979,6 +985,7 @@
       (F.sections||[]).forEach(s=>s.items.forEach(it=>{ if (!it.isNew && !it.tail) SEEN.add(it.url); }));
     }
     let seenDirty = true;
+    let SCROLL_LIST = null, SCROLL_AT = null, SCROLL_HOLD = 0;   // reset by applyFilters whenever the list changes
     function saveSeen(){
       if (!seenDirty) return; seenDirty = false;
       try { localStorage.setItem(SEEN_KEY, JSON.stringify([...SEEN].slice(-40000))); } catch(e){}
@@ -997,6 +1004,28 @@
         } else if (timers.has(c)){ clearTimeout(timers.get(c)); timers.delete(c); }
       }), { threshold:[0.5] });
       cards().forEach(c=>{ if (isSeen(c)) c.dataset.seen = "1"; else io.observe(c); });
+      // scrolled past counts too, at any speed (2026-12-12: with only the 0.7s rule a normal scroll left
+      // most cards "unseen", so clear feed skipped them and had to be tapped over and over). Walks by
+      // card position, not pixels, so a list that just changed under him (filter, clear) marks nothing.
+      let lastSample = 0, trail = 0;
+      const sample = ()=>{
+        lastSample = performance.now();
+        if (!SCROLL_LIST) SCROLL_LIST = cards().filter(c=>c.style.display!=="none" && !c.closest("[hidden]"));
+        const L = SCROLL_LIST; if (!L.length) return;
+        let lo = 0, hi = L.length;                          // first card whose middle is still below the screen
+        while (lo < hi){ const m = (lo+hi)>>1, r = L[m].getBoundingClientRect(); if (r.top + r.height/2 < innerHeight) lo = m+1; else hi = m; }
+        if (SCROLL_AT === null || performance.now() < SCROLL_HOLD){ SCROLL_AT = lo; return; }
+        for (let i = SCROLL_AT; i < lo; i++){
+          const c = L[i]; if (c.dataset.seen==="1") continue;
+          const u = decodeURIComponent(c.dataset.url||""); if (u){ SEEN.add(u); seenDirty = true; }
+          c.dataset.seen = "1"; io.unobserve(c);
+        }
+        SCROLL_AT = Math.max(SCROLL_AT, lo);
+      };
+      window.addEventListener("scroll", ()=>{
+        clearTimeout(trail); trail = setTimeout(sample, 120);
+        if (performance.now() - lastSample > 150) sample();
+      }, { passive:true, signal: bootAbort.signal });
       setInterval(saveSeen, 4000);
       document.addEventListener("visibilitychange", ()=>{ if (document.hidden) saveSeen(); });
       window.addEventListener("pagehide", saveSeen);
@@ -1086,6 +1115,8 @@
       applyFilters(); return true;
     }
     function applyFilters(){
+      const atTop = window.scrollY < 200;                             // from the top, everything below is a real scroll
+      SCROLL_LIST = null; SCROLL_AT = atTop ? 0 : null; SCROLL_HOLD = atTop ? 0 : performance.now() + 400;
       const q = SEARCH_Q.toLowerCase().trim();
       const toks = q ? q.split(/\s+/).filter(Boolean) : [];          // every word must appear, any order
       let shown = 0, foldedTotal = 0;
@@ -1330,43 +1361,52 @@
 
     document.getElementById("hidePass").onclick=function(){ document.body.classList.toggle("hidepassed"); this.classList.toggle("on"); };
 
-    // clear feed: dismiss every unreviewed piece. Since 2026-09-22 a clear trains the model as
-    // half a pass, stays cleared for good (no restore on re-scan), and hides the same piece in the
-    // same size — a different size or color is a different listing and still comes through.
-    let CLEAR_ARMED = null;
-    document.getElementById("clearFeed").onclick = async function(){
-      const ok = document.getElementById("sigok");
-      if (!CLEAR_ARMED){
-        this.textContent = "sure? tap again";
-        CLEAR_ARMED = setTimeout(()=>{ this.textContent="clear feed"; CLEAR_ARMED=null; }, 3500);
-        return;
+    // clear feed: two choices, each done in one go (2026-12-12). "clear seen" drops what he has scrolled
+    // past and keeps the rest; "clear all" empties the feed, folded and unseen pieces included, with the
+    // unseen count on the button so new pieces never go by accident. A clear trains the model as half a
+    // pass, except pieces he never saw (signals.clearedUnseen): those are hidden but teach it nothing.
+    // Only un-acted cards: never anything loved or passed, and no catalog rows or signals are touched.
+    (function clearFeedModule(){
+      const ok = document.getElementById("sigok"), btn = document.getElementById("clearFeed");
+      const box = document.getElementById("clearPick"), bSeen = document.getElementById("clearSeen"), bAll = document.getElementById("clearAll");
+      const unacted = () => cards().filter(c => c.dataset.liked==="0" && c.dataset.archived==="0");
+      const n0 = n => n.toLocaleString("en-US");
+      let shut = 0, busy = false;
+      const close = () => { clearTimeout(shut); box.hidden = true; btn.classList.remove("on"); };
+      btn.onclick = ()=>{
+        if (!box.hidden){ close(); return; }
+        const un = unacted(), seen = un.filter(c=>c.dataset.seen==="1").length, fresh = un.length - seen;
+        if (!un.length){ ok.textContent = "nothing to clear"; setTimeout(()=>{ ok.textContent=""; },2500); return; }
+        bSeen.hidden = !seen || !fresh;
+        bSeen.textContent = "clear " + n0(seen) + " seen";
+        bAll.textContent = "clear all " + n0(un.length) + (fresh ? " (" + n0(fresh) + " unseen)" : "");
+        box.hidden = false; btn.classList.add("on");
+        clearTimeout(shut); shut = setTimeout(close, 12000);
+      };
+      async function run(all){
+        if (busy) return; busy = true; close(); morePop.classList.remove("open");
+        const hit = unacted().filter(c => all || c.dataset.seen==="1");
+        const urlOf = c => decodeURIComponent(c.dataset.url||"");
+        const urls = hit.map(urlOf).filter(Boolean), blind = hit.filter(c=>c.dataset.seen!=="1").map(urlOf).filter(Boolean);
+        ok.textContent = "clearing " + n0(urls.length) + "…";
+        try {
+          const { data: t, error: ge } = await sb.from('taste').select('payload').eq('user_id', userId).single();
+          if (ge) throw ge;
+          const p = t.payload || {}; const s = p.signals = p.signals || {};
+          s.dismissedUrls = [...new Set([...(s.dismissedUrls||[]), ...urls])];
+          if (blind.length) s.clearedUnseen = [...new Set([...(s.clearedUnseen||[]), ...blind])];
+          const { error: ue } = await sb.from('taste').update({ payload: p }).eq('user_id', userId);
+          if (ue) throw ue;
+          hit.forEach(c => c.remove());
+          window.scrollTo(0, 0); applyFilters(); openIfEmpty();
+          const left = unacted().length;
+          ok.textContent = "cleared " + n0(urls.length) + (left ? ". " + n0(left) + " unseen kept" : ". your feed is empty until the next scan");
+        } catch(e){ console.error(e); ok.textContent = "couldn't clear — try again"; }
+        busy = false; setTimeout(()=>{ ok.textContent=""; }, 5000);
       }
-      clearTimeout(CLEAR_ARMED); CLEAR_ARMED = null; this.textContent = "clear feed";
-      morePop.classList.remove("open");
-      // only un-acted feed items — never anything loved or passed. This dismisses from the VIEW
-      // (adds to taste.dismissedUrls); it never touches catalog rows or signals, so no data is lost.
-      // folded tray cards stay: he hasn't seen them, so clearing them would train the model on nothing
-      // unseen cards stay too (2026-12-10): a clear only ever drops what he has actually looked at
-      const unseenLeft = cards().filter(c => c.dataset.liked==="0" && c.dataset.archived==="0" && c.dataset.seen!=="1" && !isFolded(c)).length;
-      const toClear = cards().filter(c => c.dataset.liked==="0" && c.dataset.archived==="0" && c.dataset.seen==="1"
-                                       && !(c.dataset.tail==="1" && !c.closest(".section").classList.contains("tray-open")));
-      const urls = toClear.map(c => decodeURIComponent(c.dataset.url||"")).filter(Boolean);
-      if (!urls.length){ ok.textContent = unseenLeft ? "nothing seen to clear. "+unseenLeft+" unseen stay in the unseen tab" : "nothing to clear"; setTimeout(()=>{ ok.textContent=""; },3500); return; }
-      ok.textContent = "clearing "+urls.length+"…";
-      try {
-        const { data: t, error: ge } = await sb.from('taste').select('payload').eq('user_id', userId).single();
-        if (ge) throw ge;
-        const p = t.payload || {}; const s = p.signals = p.signals || {};
-        s.dismissedUrls = [...new Set([...(s.dismissedUrls||[]), ...urls])];
-        const { error: ue } = await sb.from('taste').update({ payload: p }).eq('user_id', userId);
-        if (ue) throw ue;
-        toClear.forEach(c => c.remove());
-        applyFilters();
-        const foldedLeft = cards().filter(c => c.dataset.liked==="0" && c.dataset.archived==="0" && isFolded(c)).length;
-        ok.textContent = "cleared "+urls.length+" pieces" + (unseenLeft ? ". "+unseenLeft+" you haven't seen yet stay in the unseen tab" : "") + (foldedLeft ? " — "+foldedLeft+" more stay folded in the sections below; open a section's + more to see them, clear again to drop them too" : " — they can return on future scans");
-        setTimeout(()=>{ ok.textContent=""; },5000);
-      } catch(e){ console.error(e); ok.textContent = "couldn't clear — try again"; }
-    };
+      bSeen.onclick = ()=>run(false);
+      bAll.onclick = ()=>run(true);
+    })();
 
     // ================= YOUR MODEL (taste module) — keep feeding the nucleus post-fitting =================
     (function tasteModule(){

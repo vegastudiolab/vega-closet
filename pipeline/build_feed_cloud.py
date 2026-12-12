@@ -309,8 +309,9 @@ def build_for_user(uid, taste, catalog):
     # rates, so clearing a whole feed of Prada can't read as a penalty on Prada.
     acted = liked_ids | carted_ids | passed_ids
     n_clears = 0
+    blind = set((taste.get("signals", {}) or {}).get("clearedUnseen") or [])     # "clear all" on cards never on screen: hidden, but no opinion
     for u in dismissed:
-        if u in acted: continue
+        if u in acted or u in blind: continue
         c0 = cat_by_url.get(u)
         if not (c0 and c0.get("attrs")): continue
         if (norm(c0.get("gender")) or "men") != ugender or (ugender == "men" and c0.get("category") in ("dresses", "skirts")):
@@ -942,7 +943,16 @@ def build_for_user(uid, taste, catalog):
     s["passedStyleTags"] = dict((t,n) for t,n in passed_tags.most_common(60) if is_style(t))
     if soft: s["softPriceCeilingFromPasses"] = soft
     taste.setdefault("brands", {})["loved"] = loved; taste.setdefault("meta", {})["lastUpdated"] = TODAY
-    if not DRY_RUN: api("PATCH", f"/rest/v1/taste?user_id=eq.{uid}", {"payload": taste}, {"Prefer":"return=minimal"})
+    if not DRY_RUN:
+        # this payload was read when the run started; a clear or a never-show made since then must survive the write
+        st_t, cur = api("GET", f"/rest/v1/taste?select=payload&user_id=eq.{uid}")
+        if st_t == 200 and cur:
+            now_s = (cur[0]["payload"] or {}).get("signals") or {}
+            for k_ in ("dismissedUrls", "clearedUnseen"):
+                if now_s.get(k_): s[k_] = list(dict.fromkeys((s.get(k_) or []) + now_s[k_]))
+            now_b = (cur[0]["payload"] or {}).get("brands") or {}
+            if "avoid" in now_b: taste["brands"]["avoid"] = now_b["avoid"]
+        api("PATCH", f"/rest/v1/taste?user_id=eq.{uid}", {"payload": taste}, {"Prefer":"return=minimal"})
     print(f"  user {uid[:8]}: {total} to review ({n_tray} in the tray{', ' + str(len(shelf_items)) + ' on the search shelf' if shelf_items else ''}), {n_liked} liked, {n_arch} archived | "
           f"stage-2 vision on {n_stage2} head items ({n_fresh} fresh{', off: image model ranks' if skip_vision else ''}) | attrs backfilled {n_backfill} | image-ranked {n_clip} | {n_gated_out} gated out across {len(gated)} combos, "
           f"deep-gated: {deep_gated} | {n_foreign_out} outside-brand-wall ({n_gems} gems kept) | {n_size_retired} size-retired | {n_dupes} dupes collapsed | {n_photo_dupes} same-photo collapsed | {n_over} over the storage cap | {n_knockoff} knockoff titles | {n_family} same-piece hidden | {n_sold} sold hidden | {n_fold_aged} fold-retired | {n_avoided} avoided/brand-rule | {n_steals} steals"
