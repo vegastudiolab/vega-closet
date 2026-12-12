@@ -29,6 +29,8 @@ SHELF_DAYS = 2           # a search shelf survives this many days of nightly reb
 SHELF_MIN = 3            # a shelf with fewer live pieces than this is done and disappears
 UPLOAD_MULT = 3          # wardrobe uploads count this many times their bucket weight (receipts/rotation 3, grails 2, looks 1), capped at the user's tap count
 DIR_NUDGE = 0.06         # taste.direction: a stated preference moves a card about one decile up or down (Charles 2026-10-15: slim in, oversized/boxy out)
+FEED_MAX = int(os.environ.get("FEED_MAX", "6000"))   # un-acted cards stored per user, best first. Accounts with no sizes or
+                         # brands used to store ~39k; those writes 521'd the API every night and took the database down 2026-12-12
 NEARDUP_COS = 0.97        # same-photo collapse threshold (see assembly 1a)
 CLIP_MIN_ROWS = 300      # image model needs this many embedded rated pieces (and 30 likes) before it ranks a user
 CLIP_ON = os.environ.get("CLIP", "1").strip() != "0"   # kill switch
@@ -77,12 +79,14 @@ def api(method, path, body=None, extra=None):
     if extra: h.update(extra)
     r = urllib.request.Request(URL + path, data=data, headers=h, method=method)
     try:
-        with urllib.request.urlopen(r) as resp:
+        with urllib.request.urlopen(r, timeout=120) as resp:
             raw = resp.read().decode(); return resp.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as e:
         raw = e.read().decode()
         try: return e.code, json.loads(raw)
         except Exception: return e.code, raw
+    except (urllib.error.URLError, OSError) as e:          # dropped connection / timeout: same retry path as a 52x
+        return 0, str(e)[:200]
 
 def api_raw(method, path):
     """Binary GET (storage downloads)."""
@@ -776,6 +780,13 @@ def build_for_user(uid, taste, catalog):
                             for k in hit: drop2.add(live[k]["url"])
             n_photo_dupes = len(drop2)
             items = [it for it in items if it["url"] not in drop2]
+    # 1a-2) storage cap: nobody scrolls past this, and an uncapped write can sink the database
+    n_over = 0
+    live_c = [it for it in items if not it["isArchived"] and not it["isLiked"] and not it.get("fromScan")]
+    if len(live_c) > FEED_MAX:
+        live_c.sort(key=lambda x: -x["score"])
+        over = {it["url"] for it in live_c[FEED_MAX:]}; n_over = len(over)
+        items = [it for it in items if it["url"] not in over]
     # 1b) steals (Charles 2026-09-22): priced at or under STEAL_RATIO of what this brand+category
     #     usually lists for across the catalog (a 46k-item price index — no retail prices scraped
     #     yet), AND in the user's top half by taste. Same gender only; brand medians need >= 5 items.
@@ -904,7 +915,11 @@ def build_for_user(uid, taste, catalog):
             for it in vis[:10]:
                 print(f"     {it['score']:+.3f}{' P' if it.get('pick') else '  '}{' $' if it.get('steal') else '  '} {(it.get('brand') or '')[:20]:20s} {(it.get('title') or '')[:56]}")
     else:
-        api("POST", "/rest/v1/feeds?on_conflict=user_id", [{"user_id":uid,"payload":feed,"built_at":NOW}], {"Prefer":"resolution=merge-duplicates,return=minimal"})
+        for t_ in range(3):                                # this status went unchecked: big feeds failed silently for weeks
+            st_f, err_f = api("POST", "/rest/v1/feeds?on_conflict=user_id", [{"user_id":uid,"payload":feed,"built_at":NOW}], {"Prefer":"resolution=merge-duplicates,return=minimal"})
+            if 200 <= st_f < 300: break
+            print(f"  feed write {uid[:8]}: HTTP {st_f} {str(err_f)[:120]}"); _time.sleep(10 * (t_ + 1))
+        else: raise RuntimeError(f"feed write failed for {uid[:8]}")
 
     # taste write-back: promote brands liked >=3x (canonicalize), refresh tallies, never cool a brand
     loved = taste.get("brands", {}).get("loved", []); lset = {norm(x) for x in loved}; promoted = []
@@ -930,7 +945,7 @@ def build_for_user(uid, taste, catalog):
     if not DRY_RUN: api("PATCH", f"/rest/v1/taste?user_id=eq.{uid}", {"payload": taste}, {"Prefer":"return=minimal"})
     print(f"  user {uid[:8]}: {total} to review ({n_tray} in the tray{', ' + str(len(shelf_items)) + ' on the search shelf' if shelf_items else ''}), {n_liked} liked, {n_arch} archived | "
           f"stage-2 vision on {n_stage2} head items ({n_fresh} fresh{', off: image model ranks' if skip_vision else ''}) | attrs backfilled {n_backfill} | image-ranked {n_clip} | {n_gated_out} gated out across {len(gated)} combos, "
-          f"deep-gated: {deep_gated} | {n_foreign_out} outside-brand-wall ({n_gems} gems kept) | {n_size_retired} size-retired | {n_dupes} dupes collapsed | {n_photo_dupes} same-photo collapsed | {n_knockoff} knockoff titles | {n_family} same-piece hidden | {n_sold} sold hidden | {n_fold_aged} fold-retired | {n_avoided} avoided/brand-rule | {n_steals} steals"
+          f"deep-gated: {deep_gated} | {n_foreign_out} outside-brand-wall ({n_gems} gems kept) | {n_size_retired} size-retired | {n_dupes} dupes collapsed | {n_photo_dupes} same-photo collapsed | {n_over} over the storage cap | {n_knockoff} knockoff titles | {n_family} same-piece hidden | {n_sold} sold hidden | {n_fold_aged} fold-retired | {n_avoided} avoided/brand-rule | {n_steals} steals"
           + (f" | promoted {promoted}" if promoted else ""))
 
 def main():
@@ -943,12 +958,26 @@ def main():
         users = [u for u in users if u["user_id"] == only]
         print(f"manual scan: rebuilding only user {only[:8]} (everyone else on the nightly)")
     print(f"catalog {len(catalog)} items | {len(users)} user(s)")
+    # whoever tapped most recently builds first, and one account's failure never costs the rest
+    # their feed (2026-12-12: a dormant account's write sank the run before Charles's turn)
+    last = {}
+    if len(users) > 1:
+        st, sg = api("GET", "/rest/v1/signals?select=user_id,created_at&order=created_at.desc&limit=1000")
+        for r in (sg if st == 200 and isinstance(sg, list) else []): last.setdefault(r["user_id"], r["created_at"])
+        users.sort(key=lambda u: last.get(u["user_id"], ""), reverse=True)
+    failed = []; streak = 0
     for u in users:
-        build_for_user(u["user_id"], u.get("payload") or {}, catalog)
-    print("REBUILD DONE")
+        try:
+            build_for_user(u["user_id"], u.get("payload") or {}, catalog); streak = 0
+        except (Exception, SystemExit) as e:
+            failed.append(u["user_id"][:8]); streak += 1
+            print(f"  user {u['user_id'][:8]} FAILED: {type(e).__name__} {str(e)[:160]}")
+            if streak >= 3: print("  3 failures in a row, the database looks down: stopping"); break
+    print("REBUILD DONE" + (f" with failures: {failed}" if failed else ""))
     taste_model.write_run_record(URL, SECRET, "rebuild",
                                  {"users": len(users), "catalog": len(catalog),
-                                  "duration_s": round(_time.time() - t0)})
+                                  "failed": failed, "duration_s": round(_time.time() - t0)})
+    if failed: sys.exit(1)                                 # keep the run red so the alert fires
 
 if __name__ == "__main__":
     main()

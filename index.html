@@ -970,13 +970,13 @@
     // screen for ~0.7s. "unseen" shows un-acted cards that never have, and clear feed never clears
     // them, so a clear-all can't wipe pieces that landed after the last time he scrolled. Kept on this
     // device (localStorage). First run on a device: everything already in the feed counts as seen
-    // except the newest scan's cards, so the tab starts with what is actually new.
-    const SEEN_KEY = "vegaCloset.seen.v1";
+    // except the newest scan's cards and the folded ones, which he has never had on screen.
+    const SEEN_KEY = "vegaCloset.seen.v2";   // v1 seeded folded cards as seen
     let SEEN = null;
     try { const raw = localStorage.getItem(SEEN_KEY); if (raw) SEEN = new Set(JSON.parse(raw)); } catch(e){}
     if (!SEEN){
       SEEN = new Set();
-      (F.sections||[]).forEach(s=>s.items.forEach(it=>{ if (!it.isNew) SEEN.add(it.url); }));
+      (F.sections||[]).forEach(s=>s.items.forEach(it=>{ if (!it.isNew && !it.tail) SEEN.add(it.url); }));
     }
     let seenDirty = true;
     function saveSeen(){
@@ -1075,6 +1075,15 @@
         });
         secCards.forEach(c=>grid.appendChild(c));
       });
+    }
+    // never look empty while pieces are folded (2026-12-12: a clear left 673 folded cards and zero in
+    // view, which read as a broken feed). Opens the sections when the plain feed has nothing showing.
+    function openIfEmpty(){
+      if (SEARCH_Q || VIEW.status!=="feed") return false;
+      const un = cards().filter(c=>c.dataset.liked==="0" && c.dataset.archived==="0");
+      if (!un.length || un.some(c=>!isFolded(c))) return false;
+      document.querySelectorAll(".section").forEach(s=>s.classList.add("tray-open"));
+      applyFilters(); return true;
     }
     function applyFilters(){
       const q = SEARCH_Q.toLowerCase().trim();
@@ -1725,6 +1734,7 @@
 
     applyStates(); updateSigBar();
     applyFilters();
+    openIfEmpty();
 
     // ---- jump to top (wired after render so button exists) ----
     const topBtn = document.getElementById("topBtn");
