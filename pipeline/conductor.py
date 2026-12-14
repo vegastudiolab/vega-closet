@@ -1018,8 +1018,9 @@ def style_lane(taste_rows, requester=None):
         tee_q = interests.tee_queries(ints.get("band_tees")) if ints.get("band_tees") else []
         arch_q = interests.archive_queries(None) if "archive" in ints else []
         houses_ = interests.houses_for(p) if arch_q else []
+        pants_q = [q_ for q_ in ((ints.get("pants") or {}).get("searches") or []) if q_]     # the cuts and fabrics they named, bottoms only
         if tee_q or arch_q: qs = [q_ for q_ in qs if q_ not in _BARE_Q]
-        qs = tee_q + arch_q + qs
+        qs = list(dict.fromkeys(tee_q + arch_q + pants_q + qs))
         rxc = {c: _size_re({norm(x) for x in (v or []) if x}) for c, v in (("tops", sz.get("tops")), ("outerwear", sz.get("outerwear") or sz.get("tops")),
                ("bottoms", sz.get("waist")), ("footwear", sz.get("shoes")))}
         def fits_(cat, size):                               # this user's own per-category sizes, not the union
@@ -1041,6 +1042,8 @@ def style_lane(taste_rows, requester=None):
                 if iid in seen_: continue
                 seen_.add(iid); title = h.get("title", "") or ""; gcat = h.get("category")
                 if not fits_(gcat if gcat in ALLOWED_CATS else infer_cat(title), h.get("size", "")): continue
+                if interests.knockoff_listing(title, dn): continue
+                if q in pants_q and (gcat if gcat in ALLOWED_CATS else infer_cat(title)) != "bottoms": continue
                 if q in tee_q and not interests.tee_tag(title, dn, h.get("price"), gcat if gcat in ALLOWED_CATS else infer_cat(title)): continue
                 if q in arch_q and not interests.archive_tag(title, dn, houses_, styles=h.get("styles")): continue
                 hits.append({"url": "https://www.grailed.com/listings/" + iid, "id": iid, "platform": "grailed", "brand": dn, "title": title,

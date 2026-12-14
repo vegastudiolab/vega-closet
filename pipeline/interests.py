@@ -81,6 +81,12 @@ _ERA_WORDS = re.compile(r"\barchiv(?:e|al)\b|\brunway\b|\bmainline\b|\bsample\b|
 _SEASON = re.compile(r"\b(?:ss|fw|aw|a/w|s/s|f/w|spring|fall|autumn|winter|summer|resort|pre-?fall)\s?[- ']?((?:19|20)\d{2}|\d{2})\b", re.I)
 _YEAR = re.compile(r"\b(19[89]\d|20[0-2]\d)\b")
 
+# no-name sellers stuffing house names into a title: "xtl erd vetements style wax coated stack jeans"
+_KNOCK = re.compile(r"^\W*(?:xtl|otl|ztl|zx|xz|zt|xt)\b|\b(?:style|inspired|type)\b", re.I)
+_NONAME = re.compile(r"^(?:vintage|other|japanese brand|jean|streetwear|designer|unbranded|the unbranded brand|custom|handmade|avant garde|archival clothing)(?: ×.*)?$", re.I)
+def knockoff_listing(title, brand):
+    return bool(_NONAME.match(norm(brand)) and _KNOCK.search(title or ""))
+
 def piece_year(title):
     """Newest collection year named in the title, or None."""
     ys = []

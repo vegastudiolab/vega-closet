@@ -167,6 +167,7 @@ def build_for_user(uid, taste, catalog):
     _dir = (taste.get("direction") or {}).get("silhouettes") or {}
     prefer_sil = {norm(x) for x in (_dir.get("prefer") or []) if x}
     my_interests = (taste.get("direction") or {}).get("interests") or {}
+    pants_sil = {norm(x) for x in ((my_interests.get("pants") or {}).get("silhouettes") or []) if x}   # stated pants cuts: applies to bottoms only
     my_houses = interests.houses_for(taste) if my_interests else []
     _itag_memo = {}
     def itag(row):
@@ -396,6 +397,8 @@ def build_for_user(uid, taste, catalog):
             sv = _sil(it.get("attrs"))
             if sv in prefer_sil: s += DIR_NUDGE
             elif sv in depri_sil: s -= DIR_NUDGE
+        if pants_sil and it.get("category") == "bottoms" and _sil(it.get("attrs")) in pants_sil and _sil(it.get("attrs")) not in prefer_sil:
+            s += DIR_NUDGE
         s += INTEREST_NUDGE.get(itag(it), 0)
         return round(s, 4)
 
