@@ -29,6 +29,7 @@ SHELF_DAYS = 2           # a search shelf survives this many days of nightly reb
 SHELF_MIN = 3            # a shelf with fewer live pieces than this is done and disappears
 UPLOAD_MULT = 3          # wardrobe uploads count this many times their bucket weight (receipts/rotation 3, grails 2, looks 1), capped at the user's tap count
 INTEREST_NUDGE = {"band-tee": 0.06, "rap-tee": 0.06, "tech-tee": 0.06, "gaming-tee": 0.06, "archive": 0.04, "pre-archive": 0.02}   # stated interests (taste.direction.interests): tees move about a decile, archive less (it tags 9% of tops and bottoms; his like rate on it is 27% vs 23%)
+INTEREST_SHARE = 0.4     # stated-interest cards (archive, vintage tees) fill at most this share of a section's head; the rest is current pieces
 DIR_NUDGE = 0.06         # taste.direction: a stated preference moves a card about one decile up or down (Charles 2026-10-15: slim in, oversized/boxy out)
 FEED_MAX = int(os.environ.get("FEED_MAX", "6000"))   # un-acted cards stored per user, best first. Accounts with no sizes or
                          # brands used to store ~39k; those writes 521'd the API every night and took the database down 2026-12-12
@@ -438,9 +439,13 @@ def build_for_user(uid, taste, catalog):
     def _fam(row):
         return (norm(row.get("brand")), norm(row.get("title")), norm(row.get("sz")) or norm(row.get("size")))
     blocked_fam = set()
+    # Not on The RealReal (2026-12-14): its titles are generic ("Straight-Leg Jeans" is 2,178 different
+    # men's listings), so one cleared pair hid every other pair from that house in that size. 2,398
+    # pieces in his size that he had never been shown were hidden this way. Each TRR listing is one
+    # physical piece with its own url, so there is no relist to guard against there.
     for u in dismissed | passed_ids:
         r0 = cat_by_url.get(u)
-        if r0: blocked_fam.add(_fam(r0))
+        if r0 and r0.get("platform") != "therealreal": blocked_fam.add(_fam(r0))
     n_family = 0
     n_sold = 0
 
@@ -453,7 +458,7 @@ def build_for_user(uid, taste, catalog):
         it["isLiked"] = url in liked_ids or it["isCarted"]      # carted counts as acted/loved
         if not it["isArchived"] and not it["isLiked"] and url in dismissed:
             continue
-        if not it["isArchived"] and not it["isLiked"] and _fam(it) in blocked_fam:
+        if not it["isArchived"] and not it["isLiked"] and it.get("platform") != "therealreal" and _fam(it) in blocked_fam:
             n_family += 1
             continue
         if not it["isArchived"] and not it["isLiked"] and "sold" in (it.get("reasons") or []):
@@ -761,7 +766,9 @@ def build_for_user(uid, taste, catalog):
     groups = {}
     for it in items:
         if it["isArchived"] or it["isLiked"]: continue
-        groups.setdefault((norm(it.get("brand")), norm(it.get("title")), it.get("category")), []).append(it)
+        # TRR's generic titles need the price too, or 40 different Gucci jeans collapse into one card
+        groups.setdefault((norm(it.get("brand")), norm(it.get("title")), it.get("category"),
+                           it.get("price") if it.get("platform") == "therealreal" else None), []).append(it)
     drop = set()
     for g in groups.values():
         if len(g) < 2: continue
@@ -835,14 +842,22 @@ def build_for_user(uid, taste, catalog):
         pool, rest = ranked[:window], ranked[window:]      # only the top window competes for the head (was the whole pool: O(head x pool))
         out = []
         seen_b, seen_c, seen_s, seen_p = Counter(), Counter(), Counter(), Counter()
+        n_int = 0
+        plain_left = sum(1 for it in pool if not itag(it))
         while pool and len(out) < head:
             best, bi = None, -1
+            # balance (Charles 2026-12-14: "tops are heavy archive and vintage only"): stated-interest
+            # cards hold at most INTEREST_SHARE of the head while current pieces are still waiting
+            hold = plain_left > 0 and n_int >= INTEREST_SHARE * (len(out) + 1)
             for i, it in enumerate(pool):
+                if hold and itag(it): continue
                 eff = (it["score"] - 0.05 * seen_b[norm(it.get("brand"))]
                        - 0.03 * seen_c[_cluster(it)] - 0.01 * seen_s[it.get("platform")]
                        - 0.015 * seen_p[_cluster(it)[1]])          # palette repeats: head drifted to 70% black vs 51% of likes
                 if best is None or eff > best: best, bi = eff, i
             it = pool.pop(bi); out.append(it)
+            if itag(it): n_int += 1
+            else: plain_left -= 1
             seen_b[norm(it.get("brand"))] += 1; seen_c[_cluster(it)] += 1
             seen_s[it.get("platform")] += 1; seen_p[_cluster(it)[1]] += 1
         return out + pool + rest
@@ -902,7 +917,8 @@ def build_for_user(uid, taste, catalog):
     total = sum(1 for it in active if not it["isLiked"])
     if my_interests:
         print("  stated interests in view:", dict(Counter(itag(it) for it in active if not it["isLiked"] and itag(it))),
-              "| in the first 40 tops:", dict(Counter(itag(it) or "other" for it in [i for i in active if not i["isLiked"] and i.get("category") == "tops"][:40])))
+              "| first 40 shown, tagged share:", {k: sum(1 for it in [i for i in v if not i.get("tail")][:40] if itag(it)) for k, v in ordered.items() if v},
+              "| platforms:", dict(Counter(it.get("platform") for it in active if not it["isLiked"])))
     n_liked = sum(1 for it in active if it["isLiked"]); n_arch = sum(1 for it in items if it["isArchived"])
     plat = Counter(it.get("platform","?") for it in active if not it["isLiked"])
     lead = next((k for k in order if ordered.get(k)), order[0] if order else "outerwear")
