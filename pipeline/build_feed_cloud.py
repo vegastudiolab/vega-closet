@@ -6,7 +6,7 @@
 import os, sys, re, json, urllib.request, urllib.error, time as _time
 from collections import Counter
 from datetime import date, datetime, timezone, timedelta
-import taste_model
+import taste_model, interests
 try:
     import clip_rank                 # image-similarity ranker (needs numpy); absent -> attribute model only
 except Exception:
@@ -28,6 +28,7 @@ TRAY_MAX_AGE = 14        # folded pieces older than this many days retire from t
 SHELF_DAYS = 2           # a search shelf survives this many days of nightly rebuilds (or until the next search)
 SHELF_MIN = 3            # a shelf with fewer live pieces than this is done and disappears
 UPLOAD_MULT = 3          # wardrobe uploads count this many times their bucket weight (receipts/rotation 3, grails 2, looks 1), capped at the user's tap count
+INTEREST_NUDGE = {"band-tee": 0.06, "rap-tee": 0.06, "tech-tee": 0.06, "gaming-tee": 0.06, "archive": 0.04, "pre-archive": 0.02}   # stated interests (taste.direction.interests): tees move about a decile, archive less (it tags 9% of tops and bottoms; his like rate on it is 27% vs 23%)
 DIR_NUDGE = 0.06         # taste.direction: a stated preference moves a card about one decile up or down (Charles 2026-10-15: slim in, oversized/boxy out)
 FEED_MAX = int(os.environ.get("FEED_MAX", "6000"))   # un-acted cards stored per user, best first. Accounts with no sizes or
                          # brands used to store ~39k; those writes 521'd the API every night and took the database down 2026-12-12
@@ -165,6 +166,15 @@ def build_for_user(uid, taste, catalog):
     # and wardrobe photos of de-prioritized cuts lose their extra weight in the fit.
     _dir = (taste.get("direction") or {}).get("silhouettes") or {}
     prefer_sil = {norm(x) for x in (_dir.get("prefer") or []) if x}
+    my_interests = (taste.get("direction") or {}).get("interests") or {}
+    my_houses = interests.houses_for(taste) if my_interests else []
+    _itag_memo = {}
+    def itag(row):
+        """band-tee / rap-tee / tech-tee / gaming-tee / archive / pre-archive for this user, or None."""
+        if not my_interests: return None
+        k = (row.get("url"), bool(row.get("attrs")))
+        if k not in _itag_memo: _itag_memo[k] = interests.tag_for(row, my_interests, my_houses)
+        return _itag_memo[k]
     depri_sil = {norm(x) for x in (_dir.get("deprioritize") or []) if x}
     def _sil(a):
         v = taste_model._norm_one((a or {}).get("silhouette")); return norm(v) if v else ""
@@ -314,6 +324,7 @@ def build_for_user(uid, taste, catalog):
         if u in acted or u in blind: continue
         c0 = cat_by_url.get(u)
         if not (c0 and c0.get("attrs")): continue
+        if (itag(c0) or "").endswith("-tee"): continue        # a tee he has since said he hunts for: an old bulk clear is not a dislike
         if (norm(c0.get("gender")) or "men") != ugender or (ugender == "men" and c0.get("category") in ("dresses", "skirts")):
             continue
         labeled.append((0, c0, CLEAR_WEIGHT)); n_clears += 1
@@ -385,6 +396,7 @@ def build_for_user(uid, taste, catalog):
             sv = _sil(it.get("attrs"))
             if sv in prefer_sil: s += DIR_NUDGE
             elif sv in depri_sil: s -= DIR_NUDGE
+        s += INTEREST_NUDGE.get(itag(it), 0)
         return round(s, 4)
 
     # THE hard promise: nothing that doesn't fit THIS user ever reaches their feed. Sizes are data
@@ -627,7 +639,7 @@ def build_for_user(uid, taste, catalog):
     for it in items:
         if not it["isArchived"] and not it["isLiked"] and "unrated" not in (it.get("reasons") or []):
             b, cc = norm(it.get("brand")), norm(it.get("category"))
-            if my_brands and not brand_mine(it.get("brand")) and ("discovery:" + uid[:8]) not in (it.get("reasons") or []):
+            if my_brands and not brand_mine(it.get("brand")) and ("discovery:" + uid[:8]) not in (it.get("reasons") or []) and not (itag(it) or "").endswith("-tee"):
                 v = it["_s1"]; gt = gem_thr.get(it.get("category"))
                 if v is not None and gt is not None and v >= gt:
                     gems.setdefault(it.get("category"), []).append(it)      # capped below
@@ -735,7 +747,7 @@ def build_for_user(uid, taste, catalog):
     def ri(it):
         return {"id":it.get("id"),"platform":it.get("platform"),"brand":it.get("brand"),"title":it.get("title"),
                 "category":it.get("category"),"price":it.get("price"),"size":it.get("size"),"condition":it.get("condition"),
-                "image":it.get("image"),"url":it.get("url"),"reasons":it.get("reasons") or [],"score":it["score"],
+                "image":it.get("image"),"url":it.get("url"),"reasons":([itag(it).replace("-tee", " tee")] if itag(it) else []) + (it.get("reasons") or []),"score":it["score"],
                 "sz":it.get("sz"),"isArchived":it["isArchived"],"isLiked":it["isLiked"],"isCarted":it.get("isCarted",False),"isNew":it["isNew"],
                 "similar":it.get("similar",0),"pick":bool(it.get("pick")),
                 "steal":bool(it.get("steal")),"stealPct":it.get("steal_pct",0),"tail":bool(it.get("tail"))}
@@ -885,6 +897,9 @@ def build_for_user(uid, taste, catalog):
         secout.append({"key":key,"title":title,"subtitle":sub,"items":[ri(i) for i in ordered.get(key, []) if not i.get("fromScan")]+[ri(i) for i in lik+arc]})
     active = [it for it in items if not it["isArchived"]]
     total = sum(1 for it in active if not it["isLiked"])
+    if my_interests:
+        print("  stated interests in view:", dict(Counter(itag(it) for it in active if not it["isLiked"] and itag(it))),
+              "| in the first 40 tops:", dict(Counter(itag(it) or "other" for it in [i for i in active if not i["isLiked"] and i.get("category") == "tops"][:40])))
     n_liked = sum(1 for it in active if it["isLiked"]); n_arch = sum(1 for it in items if it["isArchived"])
     plat = Counter(it.get("platform","?") for it in active if not it["isLiked"])
     lead = next((k for k in order if ordered.get(k)), order[0] if order else "outerwear")

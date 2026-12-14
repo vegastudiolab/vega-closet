@@ -10,7 +10,7 @@
 #        BRANDS_PER_RUN (24)  -> rotates through the loved list to keep runs cheap
 import os, sys, json, time, re, random, urllib.request, urllib.error, urllib.parse
 from datetime import date
-import taste_model
+import taste_model, interests
 from collections import Counter
 
 # ---------- config (env, with local .env fallback) ----------
@@ -956,6 +956,7 @@ STYLE_QUERIES = int(os.environ.get("STYLE_QUERIES", "14"))
 STYLE_MAX = int(os.environ.get("STYLE_MAX", "300"))       # new style-lane pieces per user per run (attrs cost ~$0.004 each)
 _STYLE_STOP = set("the a an and of with in on for size new mens men's men women womens xl l m s xxl xs vintage authentic tags w/ by x "
                   "rare nwt bnwt brand used good great condition fits fit like".split())
+_BARE_Q = {"long sleeve", "short sleeve", "zip hoodie", "polo shirt", "sleeve shirt", "zip jacket", "shirt black"}   # garment names, not a taste
 STYLE_PER_CAT = int(os.environ.get("STYLE_PER_CAT", "3"))   # min searches each for bottoms + footwear
 def style_queries(uid, payload, n=STYLE_QUERIES):
     from datetime import datetime, timezone, timedelta
@@ -1011,6 +1012,14 @@ def style_lane(taste_rows, requester=None):
         facet = [["size:" + x for x in sorted(toks)], ["condition:is_new", "condition:is_gently_used"],
                  ["department:" + ("womenswear" if g == "women" else "menswear")]]
         qs = style_queries(uid, p)
+        # stated interests (taste.direction.interests): their own searches, each hit held to the
+        # interest's own quality bar (interests.py). Bare garment searches make room for them.
+        ints = (p.get("direction") or {}).get("interests") or {}
+        tee_q = interests.tee_queries(ints.get("band_tees")) if ints.get("band_tees") else []
+        arch_q = interests.archive_queries(None) if "archive" in ints else []
+        houses_ = interests.houses_for(p) if arch_q else []
+        if tee_q or arch_q: qs = [q_ for q_ in qs if q_ not in _BARE_Q]
+        qs = tee_q + arch_q + qs
         rxc = {c: _size_re({norm(x) for x in (v or []) if x}) for c, v in (("tops", sz.get("tops")), ("outerwear", sz.get("outerwear") or sz.get("tops")),
                ("bottoms", sz.get("waist")), ("footwear", sz.get("shoes")))}
         def fits_(cat, size):                               # this user's own per-category sizes, not the union
@@ -1032,6 +1041,8 @@ def style_lane(taste_rows, requester=None):
                 if iid in seen_: continue
                 seen_.add(iid); title = h.get("title", "") or ""; gcat = h.get("category")
                 if not fits_(gcat if gcat in ALLOWED_CATS else infer_cat(title), h.get("size", "")): continue
+                if q in tee_q and not interests.tee_tag(title, dn, h.get("price"), gcat if gcat in ALLOWED_CATS else infer_cat(title)): continue
+                if q in arch_q and not interests.archive_tag(title, dn, houses_, styles=h.get("styles")): continue
                 hits.append({"url": "https://www.grailed.com/listings/" + iid, "id": iid, "platform": "grailed", "brand": dn, "title": title,
                              "category": (gcat if gcat in ALLOWED_CATS else infer_cat(title)), "price": h.get("price"),
                              "size": h.get("size", ""), "condition": cond, "gender": g, "_tag": "discovery:" + uid[:8],
