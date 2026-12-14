@@ -883,6 +883,38 @@
     const userId = session.user.id;
 
     // ---- load the feed payload from Supabase ----
+    // Taps and clears load alongside it and are applied BEFORE anything is drawn: the stored feed only
+    // knows the taps made before the last scan, so drawing first showed the newest likes as new pieces
+    // (Charles 2026-12-14: no liked piece on the feed, only under liked).
+    const SIG    = {};   // url -> action ("liked"|"carted"|"passed")
+    const SIG_TS = {};   // url -> ISO timestamp of when action was taken (for date sort)
+    const tapsJob  = loadTaps();
+    const tasteJob = (async()=>{ try { return await sb.from('taste').select('payload').eq('user_id', userId).single(); } catch(e){ console.error(e); return {}; } })();
+    // this device's own latest taps, used only if the live list can't be loaded
+    const TAPS_KEY = "trm.taps." + userId;
+    function rememberTap(url, action){
+      try { const m = new Map(JSON.parse(localStorage.getItem(TAPS_KEY)||"[]")); m.delete(url); m.set(url, action||"");
+        localStorage.setItem(TAPS_KEY, JSON.stringify([...m].slice(-3000))); } catch(e){}
+    }
+    // Paginated past the 1000-row cap. The order is required: pages without one can repeat some rows
+    // and skip others, and a skipped like shows up in the feed as a new piece (2026-12-14: 206 of
+    // 1,397 likes missing on one load). Returns false if the list didn't load in full.
+    async function loadTaps(){
+      for (let from=0; from<200000; from+=1000){
+        let rows = null;
+        for (let t=0; t<3 && !rows; t++){
+          if (t) await new Promise(r=>setTimeout(r, 600*t));
+          try {
+            const res = await sb.from('signals').select('url,action,created_at').eq('user_id', userId).order('url', { ascending:true }).range(from, from+999);
+            if (res.error) console.error(res.error); else rows = res.data || [];
+          } catch(e){ console.error(e); }
+        }
+        if (!rows) return false;
+        rows.forEach(r=>{ if(r.url){ SIG[r.url]=r.action; if(r.created_at) SIG_TS[r.url]=r.created_at; } });
+        if (rows.length < 1000) return true;
+      }
+      return false;
+    }
     let FEED, BUILT_AT = null;
     try {
       const { data, error } = await sb.from('feeds').select('payload,built_at').single();
@@ -898,6 +930,22 @@
     const noFeed = !FEED || !(FEED.sections && FEED.sections.length);
     const F = FEED || { sections: [], note: '', platforms:{} };
     window.FEED = F;
+
+    // ---- apply live taps and clears to the feed before drawing it ----
+    const SIG_OK = await tapsJob;
+    if (!SIG_OK){   // fall back to what the last scan knew, then to the taps made on this device
+      (F.sections||[]).forEach(s=>s.items.forEach(it=>{ if (!SIG[it.url]){ const a = it.isCarted ? "carted" : it.isLiked ? "liked" : it.isArchived ? "passed" : ""; if (a) SIG[it.url] = a; } }));
+      try { JSON.parse(localStorage.getItem(TAPS_KEY)||"[]").forEach(([u,a])=>{ if (a) SIG[u] = a; else delete SIG[u]; }); } catch(e){}
+    }
+    else {            // full list in hand: refresh this device's copy of the newest taps
+      try { localStorage.setItem(TAPS_KEY, JSON.stringify(Object.keys(SIG).sort((a,b)=>(SIG_TS[a]||"").localeCompare(SIG_TS[b]||"")).slice(-3000).map(u=>[u,SIG[u]]))); } catch(e){}
+    }
+    const { data: TASTE_ROW } = await tasteJob;
+    const DISMISSED = new Set((TASTE_ROW && TASTE_ROW.payload && TASTE_ROW.payload.signals && TASTE_ROW.payload.signals.dismissedUrls) || []);
+    (F.sections||[]).forEach(s=>{
+      s.items.forEach(it=>{ const a = SIG[it.url] || ""; it.isCarted = a==="carted"; it.isLiked = a==="liked" || a==="carted"; it.isArchived = a==="passed"; });
+      s.items = s.items.filter(it => SIG[it.url] || !DISMISSED.has(it.url));
+    });
 
     // ---- header / note / stat ----
     document.getElementById("sub").textContent = "your feed · " + (F.date || "");
@@ -1220,41 +1268,13 @@
       "trm · prices and availability change, tap through to confirm on the platform · love and pass train your next run.";
 
     // ---- like / pass training signals -> SUPABASE (replaces localStorage + export) ----
-    // In-memory signal state keyed by url
-    const SIG    = {};   // url -> action ("liked"|"passed")
-    const SIG_TS = {};   // url -> ISO timestamp of when action was taken (for date sort)
     function actOf(url){ return SIG[url] || ""; }
     function sigTag(url){ const a=actOf(url); return a==="liked" ? "like" : a==="carted" ? "cart" : a==="passed" ? "pass" : ""; }
 
-    // Seed from LIVE signals table (source of truth), paginated past the 1000-row cap.
-    // The order is required: pages without one can repeat some rows and skip others, and a skipped
-    // like shows up in the feed as a new piece (2026-12-14: 206 of 1,397 likes missing on one load).
-    let SIG_OK = false;
-    for (let from=0; from<200000; from+=1000){
-      let rows = null;
-      for (let t=0; t<3 && !rows; t++){
-        if (t) await new Promise(r=>setTimeout(r, 600*t));
-        const res = await sb.from('signals').select('url,action,created_at').eq('user_id', userId).order('url', { ascending:true }).range(from, from+999);
-        if (res.error) console.error(res.error); else rows = res.data || [];
-      }
-      if (!rows) break;
-      rows.forEach(r=>{ if(r.url){ SIG[r.url]=r.action; if(r.created_at) SIG_TS[r.url]=r.created_at; } });
-      if (rows.length < 1000){ SIG_OK = true; break; }
-    }
-    // taps didn't load in full: use what the last scan knew, never treat a loved or passed piece as new
-    if (!SIG_OK) Object.keys(ITEM_OF).forEach(u=>{ const it = ITEM_OF[u];
-      if (!SIG[u]){ const a = it.isCarted ? "carted" : it.isLiked ? "liked" : it.isArchived ? "passed" : ""; if (a) SIG[u] = a; } });
-
     // cleared-from-view urls: the server drops these on the next rebuild, but until then the stored
     // feed payload still contains them — so honor the clear on load too, or reopening brings them back.
-    const DISMISSED = new Set();
-    let HAS_SIZES = true;
-    try {
-      const { data: tr } = await sb.from('taste').select('payload').eq('user_id', userId).single();
-      ((tr && tr.payload && tr.payload.signals && tr.payload.signals.dismissedUrls) || []).forEach(u => DISMISSED.add(u));
-      const zs = (tr && tr.payload && tr.payload.sizes) || {};
-      HAS_SIZES = !!((zs.tops || []).length && (zs.shoes || []).length);
-    } catch(e){ console.error(e); }
+    const zs = (TASTE_ROW && TASTE_ROW.payload && TASTE_ROW.payload.sizes) || {};
+    const HAS_SIZES = !TASTE_ROW || !!((zs.tops || []).length && (zs.shoes || []).length);
     // sized-less accounts browse everything, including what could never fit — nudge them once per session
     if (!HAS_SIZES){
       const n = document.createElement("div");
@@ -1344,6 +1364,7 @@
       applyFilters();                            // loved -> jumps to liked tab and leaves the feed
 
       // ---- persist ----
+      rememberTap(url, next);
       document.getElementById("sigok").textContent = "";
       try {
         if (next) {
@@ -1360,6 +1381,7 @@
         console.error(err);
         // roll back optimistic state on failure
         if (prev) SIG[url] = prev; else delete SIG[url];
+        rememberTap(url, prev);
         cardEl.dataset.sig = sigTag(url);
         cardEl.dataset.liked   = (SIG[url]==="liked" || SIG[url]==="carted") ? "1" : "0";
         cardEl.dataset.carted  = SIG[url]==="carted" ? "1" : "0";
