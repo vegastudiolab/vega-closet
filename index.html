@@ -1833,7 +1833,17 @@
         ch.classList.add("on"); FIT_GENDER = ch.dataset.g;
         $("genderNext").disabled = false;
       }, LSN));
-      $("genderNext").addEventListener("click", async () => { await loadDeck(); show("fitDeck"); dealCard(); }, LSN);
+      $("genderNext").addEventListener("click", async () => {
+        // save the pick now: it used to be written only on the last screen, so anyone who left mid-fitting had no gender on file
+        if (!PREVIEW){
+          try {
+            const { data: t } = await sb.from("taste").select("payload").eq("user_id", userId).single();
+            const p = (t && t.payload) || {}; p.gender = FIT_GENDER;
+            await sb.from("taste").update({ payload: p }).eq("user_id", userId);
+          } catch(e){ console.error(e); }
+        }
+        await loadDeck(); show("fitDeck"); dealCard();
+      }, LSN);
       function show(id){ screens.forEach(s => $(s).classList.toggle("on", s === id)); fit.scrollTop = 0; }
 
       // ---- the nucleus: never empty — lightly dense from frame one, grows with every signal ----

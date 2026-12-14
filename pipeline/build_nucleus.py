@@ -266,7 +266,30 @@ def main():
         alerts.append({"level": "warn", "key": "starved", "text": f"{pulse['feeds_starved']} feed(s) under 25 live cards"})
     for a in alerts: print(f"  ALERT [{a['level']}] {a['text']}")
 
-    payload = {"built_at": NOW.isoformat(), "pulse": pulse, "users": users,
+    # ---- signups: email + full user id per account (auth admin API). This snapshot lives in the
+    # admin's private storage path, never in the repo. step = how far onboarding got. ----
+    auth_users, pg = [], 1
+    while True:
+        sta, ra = http("GET", f"/auth/v1/admin/users?page={pg}&per_page=200")
+        part = (ra.get("users") if isinstance(ra, dict) else ra) if sta == 200 else None
+        if not isinstance(part, list): print(f"  signups: auth list failed {sta}"); break
+        auth_users += part; pg += 1
+        if len(part) < 200: break
+    t_by = {t["user_id"]: tp(t) for t in taste}
+    last_tap = {u: max(x["created_at"] for x in xs) for u, xs in by_user.items()}
+    signups = []
+    for a in auth_users:
+        p_ = t_by.get(a["id"]) or {}; n_t = len(by_user.get(a["id"], []))
+        step = ("sizes" if p_.get("sizes") else "deck" if a["id"] in deck_users else "tapped" if n_t else "signed up")
+        signups.append({"uid": a["id"], "email": a.get("email") or "", "created_at": a.get("created_at"),
+                        "last_sign_in": a.get("last_sign_in_at"), "last_tap": last_tap.get(a["id"]),
+                        "gender": norm(p_.get("gender")), "step": step, "taps": n_t})
+    signups.sort(key=lambda s: s["created_at"] or "", reverse=True)
+    # gender is asked in the fitting, which shipped 2026-07-08: split "never asked" from "asked, not saved"
+    funnel["gender_never_asked"] = sum(1 for s in signups if not s["gender"] and (s["created_at"] or "") < "2026-07-08T12")
+    funnel["gender_quit_early"] = sum(1 for s in signups if not s["gender"] and (s["created_at"] or "") >= "2026-07-08T12")
+
+    payload = {"built_at": NOW.isoformat(), "pulse": pulse, "users": users, "signups": signups,
                "funnel": funnel, "brands": brands, "catalog": comp, "costs": costs, "alerts": alerts}
 
     # ---- rolling daily history (merge with previous snapshot, replace today's row) ----

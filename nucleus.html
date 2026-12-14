@@ -219,6 +219,20 @@ function render(d) {
     `<div class="row"><div class="lbl">${l}</div><div class="trk"><div class="fill" style="width:${(f[k] || 0) / base * 100}%"></div></div><div class="n">${fmt(f[k])}</div></div>`
   ).join('') + `</div>`;
 
+  const su = d.signups || [];
+  if (su.length) {
+    const day = iso => iso ? String(iso).slice(0, 10) : '—';
+    h += `<h2>signups · ${su.length}</h2>`
+      + (f.gender_never_asked != null ? `<div class="dim" style="font-size:10px;margin:-4px 0 8px">no gender on file: ${fmt(f.gender_never_asked)} signed up before the gender step existed (served menswear) · ${fmt(f.gender_quit_early)} left before finishing the fitting</div>` : '')
+      + `<div class="scroll"><table><thead><tr>
+      <th>email</th><th>user id</th><th>signed up</th><th>last sign-in</th><th>last tap</th><th>gender</th><th>reached</th><th>taps</th>
+      </tr></thead><tbody>` + su.map(s =>
+      `<tr><td>${esc(s.email)}</td><td class="dim" style="user-select:all;font-size:10px;white-space:nowrap">${esc(s.uid)}</td>
+       <td class="dim">${day(s.created_at)}</td><td class="dim">${day(s.last_sign_in)}</td><td class="dim">${day(s.last_tap)}</td>
+       <td>${esc(s.gender || '—')}</td><td class="dim">${esc(s.step)}</td><td>${fmt(s.taps)}</td></tr>`
+    ).join('') + `</tbody></table></div>`;
+  }
+
   const users = d.users || [];
   h += `<h2>feed health · ${users.length} users</h2><div class="scroll"><table><thead><tr>
     <th>user</th><th>gender</th><th>brands</th><th>taps</th><th>live</th><th>liked</th><th>dismissed</th><th>built</th>
