@@ -1227,12 +1227,23 @@
     function sigTag(url){ const a=actOf(url); return a==="liked" ? "like" : a==="carted" ? "cart" : a==="passed" ? "pass" : ""; }
 
     // Seed from LIVE signals table (source of truth), paginated past the 1000-row cap.
-    for (let from=0; from<40000; from+=1000){
-      const { data: rows, error } = await sb.from('signals').select('url,action,created_at').eq('user_id', userId).range(from, from+999);
-      if (error){ console.error(error); break; }
-      (rows||[]).forEach(r=>{ if(r.url){ SIG[r.url]=r.action; if(r.created_at) SIG_TS[r.url]=r.created_at; } });
-      if (!rows || rows.length < 1000) break;
+    // The order is required: pages without one can repeat some rows and skip others, and a skipped
+    // like shows up in the feed as a new piece (2026-12-14: 206 of 1,397 likes missing on one load).
+    let SIG_OK = false;
+    for (let from=0; from<200000; from+=1000){
+      let rows = null;
+      for (let t=0; t<3 && !rows; t++){
+        if (t) await new Promise(r=>setTimeout(r, 600*t));
+        const res = await sb.from('signals').select('url,action,created_at').eq('user_id', userId).order('url', { ascending:true }).range(from, from+999);
+        if (res.error) console.error(res.error); else rows = res.data || [];
+      }
+      if (!rows) break;
+      rows.forEach(r=>{ if(r.url){ SIG[r.url]=r.action; if(r.created_at) SIG_TS[r.url]=r.created_at; } });
+      if (rows.length < 1000){ SIG_OK = true; break; }
     }
+    // taps didn't load in full: use what the last scan knew, never treat a loved or passed piece as new
+    if (!SIG_OK) Object.keys(ITEM_OF).forEach(u=>{ const it = ITEM_OF[u];
+      if (!SIG[u]){ const a = it.isCarted ? "carted" : it.isLiked ? "liked" : it.isArchived ? "passed" : ""; if (a) SIG[u] = a; } });
 
     // cleared-from-view urls: the server drops these on the next rebuild, but until then the stored
     // feed payload still contains them — so honor the clear on load too, or reopening brings them back.
