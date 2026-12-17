@@ -1116,7 +1116,9 @@
       // zero-count chips hide themselves (unless selected) — no dead taps
       const chip = (l,v,k)=>{
         const n = chipCount(k,v,cs), on = VIEW[k]===v;
-        if (!n && !on && v!=="all") return "";
+        // the main tabs never hide: with nothing left to review the feed tab used to vanish, with no way back to it
+        const keep = k==="status" && (v==="feed" || v==="liked" || v==="cart" || v==="archived");
+        if (!n && !on && v!=="all" && !keep) return "";
         return `<button class="filt${on?" on":""}" data-g="${k}" data-v="${v}">${l} <span class="c">${n}</span></button>`;
       };
       const chipS= (l,v)=>`<button class="filt${VIEW.sort===v?" on":""}" data-g="sort" data-v="${v}">${l}</button>`;
@@ -1135,19 +1137,27 @@
         `</div>`);
     }
     function applySort(visibleCards){
-      if (VIEW.sort === "default") return;
+      // liked, cart and passed open newest first (Charles 2026-12-16), unless a sort is picked
+      const acted = VIEW.status==="liked" || VIEW.status==="cart" || VIEW.status==="archived";
+      const SORT = (VIEW.sort === "default" && acted) ? "date-desc" : VIEW.sort;
+      const tsOf = c => SIG_TS[decodeURIComponent(c.dataset.url||"")] || "0";
+      // the sections follow too: the one holding the newest tap comes first, and they go back to their own order elsewhere
+      const root = document.getElementById("sections"), secs = [...root.querySelectorAll(":scope > .section")];
+      secs.forEach((sec,i)=>{ if (!sec.dataset.idx) sec.dataset.idx = String(i + 1); });
+      const newest = sec => visibleCards.filter(c => c.closest(".section") === sec).reduce((m,c)=>{ const t = tsOf(c); return t > m ? t : m; }, "0");
+      const want = (SORT === "date-desc" && acted)
+        ? secs.map(sec => [sec, newest(sec)]).sort((a,b)=> b[1].localeCompare(a[1]) || (+a[0].dataset.idx - +b[0].dataset.idx)).map(x => x[0])
+        : secs.slice().sort((a,b)=> +a.dataset.idx - +b.dataset.idx);
+      if (want.some((sec,i)=> sec !== secs[i])) want.forEach(sec => root.appendChild(sec));
+      if (SORT === "default") return;
       document.querySelectorAll(".section").forEach(sec=>{
         const grid = sec.querySelector(".grid"); if (!grid) return;
         const secCards = visibleCards.filter(c => c.closest(".section") === sec);
         if (secCards.length < 2) return;
         secCards.sort((a,b)=>{
-          if (VIEW.sort==="date-desc"){
-            const ta = SIG_TS[decodeURIComponent(a.dataset.url||"")] || "0";
-            const tb = SIG_TS[decodeURIComponent(b.dataset.url||"")] || "0";
-            return tb.localeCompare(ta);
-          }
-          if (VIEW.sort==="price-asc")  return (+a.dataset.price||0) - (+b.dataset.price||0);
-          if (VIEW.sort==="price-desc") return (+b.dataset.price||0) - (+a.dataset.price||0);
+          if (SORT==="date-desc") return tsOf(b).localeCompare(tsOf(a));
+          if (SORT==="price-asc")  return (+a.dataset.price||0) - (+b.dataset.price||0);
+          if (SORT==="price-desc") return (+b.dataset.price||0) - (+a.dataset.price||0);
           return 0;
         });
         secCards.forEach(c=>grid.appendChild(c));
